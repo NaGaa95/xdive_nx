@@ -1,0 +1,8 @@
+/build/
+*.elf
+*.nacp
+*.nro
+*.nso
+*.npdm
+*.map
+debug.log
