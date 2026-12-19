@@ -2185,23 +2185,29 @@ static EGLBoolean eglSwapBuffers_log(EGLDisplay d, EGLSurface s) {
 #else /* !XDIVE_USE_GLD: fast direct path (Mesa 26) or lean safe staging v4 (Mesa 20) */
 void gl_diag_dump(void) {
   debugPrintf("  --- GL diagnostic off (Mesa %d %s) ---\n",
-              XDIVE_MESA_MAJOR, XDIVE_MESA20_SAFE_STAGE ? "lean-stage-v4" : "direct");
+              XDIVE_MESA_MAJOR, XDIVE_MESA20_SAFE_STAGE ? "lean-stage-v5" : "direct");
 }
 
 #if XDIVE_MESA20_SAFE_STAGE
-/* Lean, allocation-free Mesa 20 staging v4:
- * - Zero per-map memalign/free or 8 KB guard memset/scan (reusable scratch pool).
- * - Zero per-draw mutexes, zero svcGetThreadId(), zero glReadPixels stalls.
- * - Preserves Mesa 20's required map/unmap lifecycle while uploading safely via
- *   glBufferSubData so Mesa 20 never aliases heap memory and never blacks out
- *   after Unity's gameplay surface recreation. */
-#define M20_BUF_SLOTS     4096u
-#define M20_TARGET_SLOTS  12
-#define M20_SCRATCH_SLOTS 8
-#define M20_FLUSH_RANGES  8u
+/* Hardened, allocation-free Mesa 20 staging v5:
+ * - Reusable 16-slot scratch pool (+ dynamic fallback if all slots busy).
+ * - Tombstone-reclaimed 16384-slot buffer table (no 4096-ID exhaustion).
+ * - Per-VAO GL_ELEMENT_ARRAY_BUFFER tracking + glBindBufferBase/Range +
+ *   GL query fallback if a binding or size was missed.
+ * - Stages ALL non-read, non-persistent write maps so raw Mesa 20
+ *   glMapBufferRange pointers (which can alias live newlib heap on Mesa 20.1)
+ *   are never handed to Unity. */
+#define M20_BUF_SLOTS     16384u
+#define M20_VAO_SLOTS     2048u
+#define M20_TARGET_SLOTS  16
+#define M20_SCRATCH_SLOTS 16
+#define M20_FLUSH_RANGES  16u
+#define M20_ID_EMPTY      0u
+#define M20_ID_DELETED    0xFFFFFFFFu
 
 typedef struct { GLintptr offset; GLsizeiptr length; } M20FlushRange;
 typedef struct { GLenum target; GLuint buffer; } M20TargetBind;
+typedef struct { GLuint id; GLuint ebo; } M20Vao;
 typedef struct {
   uint8_t *ptr;
   size_t   cap;
@@ -2210,7 +2216,8 @@ typedef struct {
 typedef struct {
   GLuint        id;
   GLsizeiptr    size;
-  int           scratch_idx; /* -1 when not staged */
+  int           scratch_idx; /* -1 when not pool-staged */
+  uint8_t      *dyn_ptr;     /* non-NULL when dynamically staged */
   GLintptr      map_offset;
   GLsizeiptr    map_length;
   GLbitfield    map_access;
@@ -2221,35 +2228,128 @@ typedef struct {
 } M20Buf;
 
 static M20TargetBind m20_targets[M20_TARGET_SLOTS];
+static M20Vao        m20_vaos[M20_VAO_SLOTS];
+static GLuint        m20_cur_vao;
 static M20Scratch    m20_scratch[M20_SCRATCH_SLOTS];
 static M20Buf        m20_bufs[M20_BUF_SLOTS];
 static Mutex         m20_lock;
 
-static GLuint m20_get_bound(GLenum target) {
+static GLenum m20_binding_pname(GLenum target) {
+  switch (target) {
+    case GL_ARRAY_BUFFER:              return GL_ARRAY_BUFFER_BINDING;
+    case GL_ELEMENT_ARRAY_BUFFER:      return GL_ELEMENT_ARRAY_BUFFER_BINDING;
+    case GL_UNIFORM_BUFFER:            return GL_UNIFORM_BUFFER_BINDING;
+    case GL_COPY_READ_BUFFER:          return GL_COPY_READ_BUFFER_BINDING;
+    case GL_COPY_WRITE_BUFFER:         return GL_COPY_WRITE_BUFFER_BINDING;
+    case GL_PIXEL_PACK_BUFFER:         return GL_PIXEL_PACK_BUFFER_BINDING;
+    case GL_PIXEL_UNPACK_BUFFER:       return GL_PIXEL_UNPACK_BUFFER_BINDING;
+    case GL_TRANSFORM_FEEDBACK_BUFFER: return GL_TRANSFORM_FEEDBACK_BUFFER_BINDING;
+#ifdef GL_SHADER_STORAGE_BUFFER_BINDING
+    case GL_SHADER_STORAGE_BUFFER:     return GL_SHADER_STORAGE_BUFFER_BINDING;
+#endif
+    default:                           return 0;
+  }
+}
+
+static M20Vao *m20_find_vao_locked(GLuint id, bool create) {
+  if (id == M20_ID_EMPTY || id == M20_ID_DELETED) return NULL;
+  unsigned h = (id * 2654435761u) & (M20_VAO_SLOTS - 1u);
+  M20Vao *first_tomb = NULL;
+  for (unsigned n = 0; n < M20_VAO_SLOTS; n++) {
+    M20Vao *v = &m20_vaos[(h + n) & (M20_VAO_SLOTS - 1u)];
+    if (v->id == id) return v;
+    if (v->id == M20_ID_DELETED) {
+      if (!first_tomb) first_tomb = v;
+      continue;
+    }
+    if (v->id == M20_ID_EMPTY) {
+      if (!create) return NULL;
+      M20Vao *dst = first_tomb ? first_tomb : v;
+      dst->id = id;
+      dst->ebo = 0;
+      return dst;
+    }
+  }
+  if (create && first_tomb) {
+    first_tomb->id = id;
+    first_tomb->ebo = 0;
+    return first_tomb;
+  }
+  return NULL;
+}
+
+static GLuint m20_get_bound_locked(GLenum target) {
+  if (target == GL_ELEMENT_ARRAY_BUFFER && m20_cur_vao != 0) {
+    M20Vao *v = m20_find_vao_locked(m20_cur_vao, false);
+    return v ? v->ebo : 0;
+  }
   for (int i = 0; i < M20_TARGET_SLOTS; i++)
     if (m20_targets[i].target == target) return m20_targets[i].buffer;
   return 0;
 }
-static void m20_set_bound(GLenum target, GLuint buf) {
+
+static void m20_set_bound_locked(GLenum target, GLuint buf) {
+  if (target == GL_ELEMENT_ARRAY_BUFFER && m20_cur_vao != 0) {
+    M20Vao *v = m20_find_vao_locked(m20_cur_vao, true);
+    if (v) v->ebo = buf;
+    return;
+  }
   for (int i = 0; i < M20_TARGET_SLOTS; i++)
     if (m20_targets[i].target == target) { m20_targets[i].buffer = buf; return; }
   for (int i = 0; i < M20_TARGET_SLOTS; i++)
     if (m20_targets[i].target == 0) { m20_targets[i].target = target; m20_targets[i].buffer = buf; return; }
 }
-static M20Buf *m20_find_buf(GLuint id, bool create) {
-  if (!id) return NULL;
+
+static GLuint m20_get_bound_checked(GLenum target) {
+  mutexLock(&m20_lock);
+  GLuint buf = m20_get_bound_locked(target);
+  mutexUnlock(&m20_lock);
+  if (buf == 0) {
+    GLenum pname = m20_binding_pname(target);
+    if (pname) {
+      GLint cur = 0;
+      glGetIntegerv(pname, &cur);
+      if (cur > 0) {
+        buf = (GLuint)cur;
+        mutexLock(&m20_lock);
+        m20_set_bound_locked(target, buf);
+        mutexUnlock(&m20_lock);
+      }
+    }
+  }
+  return buf;
+}
+
+static M20Buf *m20_find_buf_locked(GLuint id, bool create) {
+  if (id == M20_ID_EMPTY || id == M20_ID_DELETED) return NULL;
   unsigned h = (id * 2654435761u) & (M20_BUF_SLOTS - 1u);
+  M20Buf *first_tomb = NULL;
   for (unsigned n = 0; n < M20_BUF_SLOTS; n++) {
     M20Buf *b = &m20_bufs[(h + n) & (M20_BUF_SLOTS - 1u)];
     if (b->id == id) return b;
-    if (b->id == 0) {
-      if (create) { b->id = id; b->scratch_idx = -1; return b; }
-      return NULL;
+    if (b->id == M20_ID_DELETED) {
+      if (!first_tomb) first_tomb = b;
+      continue;
     }
+    if (b->id == M20_ID_EMPTY) {
+      if (!create) return NULL;
+      M20Buf *dst = first_tomb ? first_tomb : b;
+      memset(dst, 0, sizeof(*dst));
+      dst->id = id;
+      dst->scratch_idx = -1;
+      return dst;
+    }
+  }
+  if (create && first_tomb) {
+    memset(first_tomb, 0, sizeof(*first_tomb));
+    first_tomb->id = id;
+    first_tomb->scratch_idx = -1;
+    return first_tomb;
   }
   return NULL;
 }
-static int m20_acquire_scratch(size_t need) {
+
+static int m20_acquire_scratch_locked(size_t need) {
   for (int i = 0; i < M20_SCRATCH_SLOTS; i++) {
     if (!m20_scratch[i].in_use) {
       if (m20_scratch[i].cap < need) {
@@ -2269,62 +2369,136 @@ static int m20_acquire_scratch(size_t need) {
 
 static void gl_BindBuffer_m20(GLenum target, GLuint buffer) {
   glBindBuffer(target, buffer);
-  m20_set_bound(target, buffer);
+  mutexLock(&m20_lock);
+  m20_set_bound_locked(target, buffer);
+  mutexUnlock(&m20_lock);
+}
+
+static void gl_BindBufferBase_m20(GLenum target, GLuint index, GLuint buffer) {
+  glBindBufferBase(target, index, buffer);
+  mutexLock(&m20_lock);
+  m20_set_bound_locked(target, buffer);
+  mutexUnlock(&m20_lock);
+}
+
+static void gl_BindBufferRange_m20(GLenum target, GLuint index, GLuint buffer,
+                                   GLintptr offset, GLsizeiptr size) {
+  glBindBufferRange(target, index, buffer, offset, size);
+  mutexLock(&m20_lock);
+  m20_set_bound_locked(target, buffer);
+  mutexUnlock(&m20_lock);
+}
+
+static void gl_BindVertexArray_m20(GLuint array) {
+  glBindVertexArray(array);
+  mutexLock(&m20_lock);
+  m20_cur_vao = array;
+  if (array != 0)
+    (void)m20_find_vao_locked(array, true);
+  mutexUnlock(&m20_lock);
+}
+
+static void gl_DeleteVertexArrays_m20(GLsizei n, const GLuint *arrays) {
+  glDeleteVertexArrays(n, arrays);
+  if (!arrays || n <= 0) return;
+  mutexLock(&m20_lock);
+  for (GLsizei i = 0; i < n; i++) {
+    if (arrays[i] == 0) continue;
+    if (m20_cur_vao == arrays[i]) m20_cur_vao = 0;
+    M20Vao *v = m20_find_vao_locked(arrays[i], false);
+    if (v) {
+      v->id = M20_ID_DELETED;
+      v->ebo = 0;
+    }
+  }
+  mutexUnlock(&m20_lock);
 }
 
 static void gl_BufferData_m20(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
-  GLuint buf = m20_get_bound(target);
+  GLuint buf = m20_get_bound_checked(target);
   glBufferData(target, size, data, usage);
   if (buf) {
+    uint8_t *old_dyn = NULL;
     mutexLock(&m20_lock);
-    M20Buf *b = m20_find_buf(buf, true);
+    M20Buf *b = m20_find_buf_locked(buf, true);
     if (b) {
       if (b->scratch_idx >= 0) {
         m20_scratch[b->scratch_idx].in_use = 0;
         b->scratch_idx = -1;
       }
+      old_dyn = b->dyn_ptr;
+      b->dyn_ptr = NULL;
       b->size = size;
     }
     mutexUnlock(&m20_lock);
+    if (old_dyn) free(old_dyn);
   }
 }
 
 static void *gl_MapBufferRange_m20(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
-  GLuint buf = m20_get_bound(target);
+  GLuint buf = m20_get_bound_checked(target);
   const GLbitfield persistent = 0x0040u, coherent = 0x0080u;
-  const GLbitfield invalidate = GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
   if (buf && length > 0 && offset >= 0 &&
-      (access & GL_MAP_WRITE_BIT) && (access & invalidate) &&
+      (access & GL_MAP_WRITE_BIT) &&
       !(access & GL_MAP_READ_BIT) && !(access & (persistent | coherent))) {
+    GLsizeiptr known_size = 0;
+    mutexLock(&m20_lock);
+    M20Buf *b0 = m20_find_buf_locked(buf, true);
+    if (b0) known_size = b0->size;
+    mutexUnlock(&m20_lock);
+    if (known_size <= 0) {
+      GLint gl_sz = 0;
+      glGetBufferParameteriv(target, GL_BUFFER_SIZE, &gl_sz);
+      if (gl_sz > 0) {
+        known_size = (GLsizeiptr)gl_sz;
+        mutexLock(&m20_lock);
+        M20Buf *b1 = m20_find_buf_locked(buf, true);
+        if (b1) b1->size = known_size;
+        mutexUnlock(&m20_lock);
+      }
+    }
+
     void *ret = NULL;
     mutexLock(&m20_lock);
-    M20Buf *b = m20_find_buf(buf, true);
-    if (b && b->scratch_idx < 0 && b->size > 0 && (u64)offset + (u64)length <= (u64)b->size) {
-      int si = m20_acquire_scratch((size_t)length);
+    M20Buf *b = m20_find_buf_locked(buf, true);
+    if (b && b->scratch_idx < 0 && !b->dyn_ptr &&
+        b->size > 0 && (u64)offset + (u64)length <= (u64)b->size) {
+      int si = m20_acquire_scratch_locked((size_t)length);
+      uint8_t *ptr = NULL;
       if (si >= 0) {
+        ptr = m20_scratch[si].ptr;
         b->scratch_idx = si;
+      } else {
+        ptr = (uint8_t *)malloc((size_t)length);
+        b->dyn_ptr = ptr;
+      }
+      if (ptr) {
         b->map_offset  = offset;
         b->map_length  = length;
         b->map_access  = access;
         b->flush_min   = length;
         b->flush_end   = 0;
         b->flush_count = 0;
-        ret = m20_scratch[si].ptr;
+        ret = ptr;
       }
     }
     mutexUnlock(&m20_lock);
     if (ret) return ret;
   }
+  static unsigned raw_logs;
+  if (__sync_fetch_and_add(&raw_logs, 1) < 16)
+    debugPrintf("[m20] RAW glMapBufferRange fallback tgt=0x%x buf=%u off=%ld len=%ld access=0x%x\n",
+                target, buf, (long)offset, (long)length, access);
   return glMapBufferRange(target, offset, length, access);
 }
 
 static void gl_FlushMappedBufferRange_m20(GLenum target, GLintptr offset, GLsizeiptr length) {
-  GLuint buf = m20_get_bound(target);
+  GLuint buf = m20_get_bound_checked(target);
   int handled = 0;
   if (buf) {
     mutexLock(&m20_lock);
-    M20Buf *b = m20_find_buf(buf, false);
-    if (b && b->scratch_idx >= 0) {
+    M20Buf *b = m20_find_buf_locked(buf, false);
+    if (b && (b->scratch_idx >= 0 || b->dyn_ptr != NULL)) {
       if (offset >= 0 && length >= 0 && offset <= b->map_length && length <= b->map_length - offset) {
         if (offset < b->flush_min) b->flush_min = offset;
         if (offset + length > b->flush_end) b->flush_end = offset + length;
@@ -2343,8 +2517,10 @@ static void gl_FlushMappedBufferRange_m20(GLenum target, GLintptr offset, GLsize
 }
 
 static GLboolean gl_UnmapBuffer_m20(GLenum target) {
-  GLuint buf = m20_get_bound(target);
+  GLuint buf = m20_get_bound_checked(target);
   int si = -1;
+  uint8_t *dyn_ptr = NULL;
+  const uint8_t *base_ptr = NULL;
   GLintptr offset = 0, flush_min = 0, flush_end = 0;
   GLsizeiptr length = 0;
   GLbitfield access = 0;
@@ -2353,9 +2529,11 @@ static GLboolean gl_UnmapBuffer_m20(GLenum target) {
 
   if (buf) {
     mutexLock(&m20_lock);
-    M20Buf *b = m20_find_buf(buf, false);
-    if (b && b->scratch_idx >= 0) {
+    M20Buf *b = m20_find_buf_locked(buf, false);
+    if (b && (b->scratch_idx >= 0 || b->dyn_ptr != NULL)) {
       si          = b->scratch_idx;
+      dyn_ptr     = b->dyn_ptr;
+      base_ptr    = (si >= 0) ? m20_scratch[si].ptr : dyn_ptr;
       offset      = b->map_offset;
       length      = b->map_length;
       access      = b->map_access;
@@ -2365,13 +2543,14 @@ static GLboolean gl_UnmapBuffer_m20(GLenum target) {
       if (flush_count && flush_count <= M20_FLUSH_RANGES)
         memcpy(ranges, b->flush_ranges, flush_count * sizeof(ranges[0]));
       b->scratch_idx = -1;
+      b->dyn_ptr     = NULL;
       b->map_length  = 0;
       b->flush_count = 0;
     }
     mutexUnlock(&m20_lock);
   }
 
-  if (si < 0)
+  if (!base_ptr)
     return glUnmapBuffer(target);
 
   M20FlushRange commits[M20_FLUSH_RANGES];
@@ -2385,40 +2564,34 @@ static GLboolean gl_UnmapBuffer_m20(GLenum target) {
     commits[0].offset = flush_min; commits[0].length = flush_end - flush_min; ncommit = 1;
   }
 
-  const uint8_t *base_ptr = m20_scratch[si].ptr;
   const GLbitfield commit_access = GL_MAP_WRITE_BIT |
                                    GL_MAP_INVALIDATE_RANGE_BIT |
                                    GL_MAP_UNSYNCHRONIZED_BIT;
   GLboolean result = GL_TRUE;
-  GLintptr span_min = length, span_end = 0;
   for (unsigned ci = 0; ci < ncommit; ci++) {
     const GLintptr rel = commits[ci].offset;
     const GLsizeiptr bytes = commits[ci].length;
     if (bytes <= 0 || rel < 0 || rel > length || bytes > length - rel)
       continue;
-    if (rel < span_min) span_min = rel;
-    if (rel + bytes > span_end) span_end = rel + bytes;
-  }
-  if (span_end > span_min) {
-    void *dst = glMapBufferRange(target, offset + span_min, span_end - span_min, commit_access);
+    void *dst = glMapBufferRange(target, offset + rel, bytes, commit_access);
     if (!dst) {
       result = GL_FALSE;
-    } else if (!glUnmapBuffer(target)) {
-      result = GL_FALSE;
-    } else {
-      for (unsigned ci = 0; ci < ncommit; ci++) {
-        const GLintptr rel = commits[ci].offset;
-        const GLsizeiptr bytes = commits[ci].length;
-        if (bytes <= 0 || rel < 0 || rel > length || bytes > length - rel)
-          continue;
-        glBufferSubData(target, offset + rel, bytes, base_ptr + rel);
-      }
+      continue;
     }
+    if (!glUnmapBuffer(target)) {
+      result = GL_FALSE;
+      continue;
+    }
+    glBufferSubData(target, offset + rel, bytes, base_ptr + rel);
   }
 
-  mutexLock(&m20_lock);
-  m20_scratch[si].in_use = 0;
-  mutexUnlock(&m20_lock);
+  if (si >= 0) {
+    mutexLock(&m20_lock);
+    m20_scratch[si].in_use = 0;
+    mutexUnlock(&m20_lock);
+  } else if (dyn_ptr) {
+    free(dyn_ptr);
+  }
   return result;
 }
 
@@ -2427,13 +2600,29 @@ static void gl_DeleteBuffers_m20(GLsizei n, const GLuint *buffers) {
   if (!buffers || n <= 0) return;
   mutexLock(&m20_lock);
   for (GLsizei i = 0; i < n; i++) {
-    M20Buf *b = m20_find_buf(buffers[i], false);
+    GLuint id = buffers[i];
+    if (id == 0) continue;
+    for (int t = 0; t < M20_TARGET_SLOTS; t++)
+      if (m20_targets[t].buffer == id) m20_targets[t].buffer = 0;
+    if (m20_cur_vao != 0) {
+      M20Vao *v = m20_find_vao_locked(m20_cur_vao, false);
+      if (v && v->ebo == id) v->ebo = 0;
+    }
+    M20Buf *b = m20_find_buf_locked(id, false);
     if (b) {
       if (b->scratch_idx >= 0) {
         m20_scratch[b->scratch_idx].in_use = 0;
         b->scratch_idx = -1;
       }
+      uint8_t *dp = b->dyn_ptr;
+      b->dyn_ptr = NULL;
       b->size = 0;
+      b->id = M20_ID_DELETED;
+      if (dp) {
+        mutexUnlock(&m20_lock);
+        free(dp);
+        mutexLock(&m20_lock);
+      }
     }
   }
   mutexUnlock(&m20_lock);
@@ -2491,6 +2680,10 @@ static __eglMustCastToProperFunctionPointerType eglGetProcAddress_passthrough(co
     if (!strcmp(name, "glDrawElementsInstanced")) return (__eglMustCastToProperFunctionPointerType)&gl_DrawElementsInstanced_log;
 #if XDIVE_MESA20_SAFE_STAGE
     if (!strcmp(name, "glBindBuffer"))            return (__eglMustCastToProperFunctionPointerType)&gl_BindBuffer_m20;
+    if (!strcmp(name, "glBindBufferBase"))        return (__eglMustCastToProperFunctionPointerType)&gl_BindBufferBase_m20;
+    if (!strcmp(name, "glBindBufferRange"))       return (__eglMustCastToProperFunctionPointerType)&gl_BindBufferRange_m20;
+    if (!strcmp(name, "glBindVertexArray"))       return (__eglMustCastToProperFunctionPointerType)&gl_BindVertexArray_m20;
+    if (!strcmp(name, "glDeleteVertexArrays"))    return (__eglMustCastToProperFunctionPointerType)&gl_DeleteVertexArrays_m20;
     if (!strcmp(name, "glBufferData"))            return (__eglMustCastToProperFunctionPointerType)&gl_BufferData_m20;
     if (!strcmp(name, "glMapBufferRange"))        return (__eglMustCastToProperFunctionPointerType)&gl_MapBufferRange_m20;
     if (!strcmp(name, "glFlushMappedBufferRange"))return (__eglMustCastToProperFunctionPointerType)&gl_FlushMappedBufferRange_m20;
@@ -3073,7 +3266,10 @@ DynLibFunction dynlib_functions[] = {
   { "glDrawElementsInstanced", (uintptr_t)&gl_DrawElementsInstanced_log },
   { "glUseProgram", (uintptr_t)&glUseProgram },
   { "glBindBuffer", (uintptr_t)&gl_BindBuffer_m20 },
-  { "glBindVertexArray", (uintptr_t)&glBindVertexArray },
+  { "glBindBufferBase", (uintptr_t)&gl_BindBufferBase_m20 },
+  { "glBindBufferRange", (uintptr_t)&gl_BindBufferRange_m20 },
+  { "glBindVertexArray", (uintptr_t)&gl_BindVertexArray_m20 },
+  { "glDeleteVertexArrays", (uintptr_t)&gl_DeleteVertexArrays_m20 },
   { "glBufferData", (uintptr_t)&gl_BufferData_m20 },
   { "glBufferSubData", (uintptr_t)&glBufferSubData },
   { "glMapBufferRange", (uintptr_t)&gl_MapBufferRange_m20 },
