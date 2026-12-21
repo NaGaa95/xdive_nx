@@ -1083,14 +1083,14 @@ static void mmap_log_regions(void) {
 // read-only FILE maps are therefore DEDUPED: one shared pinned buffer per (length,offset)
 // so the repeated ~66MB/~25MB lib maps collapse to a single copy each.
 #define MMAP_FB_MAX 512
-static struct { void *ptr; size_t len; } g_fb[MMAP_FB_MAX];
+static struct { void *ptr; size_t len; size_t req_len; } g_fb[MMAP_FB_MAX];
 static int g_fb_n;
 #define MMAP_MAPC_N 8
 static struct { size_t len; long off; void *ptr; } g_mapc[MMAP_MAPC_N];
 static int g_mapc_n;
 #define MMAP_DEDUP_MIN ((size_t)16 * 1024 * 1024)
 
-static void *mmap_fallback(size_t length, int anon, int fd, long offset) {
+static void *mmap_fallback(size_t length, int prot, int anon, int fd, long offset) {
   int ro_file = (!anon && fd >= 0);
   if (ro_file && length >= MMAP_DEDUP_MIN) {
     gc_crit_enter();
@@ -1106,6 +1106,13 @@ static void *mmap_fallback(size_t length, int anon, int fd, long offset) {
     mutexUnlock(&mmap_lock);
     gc_crit_exit();
   }
+  size_t req_len = length;
+  /* Unity alignment over-maps (e.g. 255 MB for a 128 MB-aligned pool) get an
+   * already-aligned pointer from memalign(MMAP_BIG_ALIGN, ...) and immediately
+   * munmap the tail. Cap the physical backing to MMAP_BIG_ALIGN to avoid
+   * pinning 127 MB of wasted RAM per OC-overflowed pool on 4 GB Switches. */
+  if (anon && prot == 0 && length > MMAP_BIG_ALIGN && length < 2 * MMAP_BIG_ALIGN)
+    length = MMAP_BIG_ALIGN;
   size_t align = (length >= MMAP_BIG_THRESH && anon) ? MMAP_BIG_ALIGN : MMAP_PAGE;
   void *q = memalign(align, length);
   if (!q) {
@@ -1144,22 +1151,31 @@ static void *mmap_fallback(size_t length, int anon, int fd, long offset) {
       return q;
     }
   }
-  if (g_fb_n < MMAP_FB_MAX) { g_fb[g_fb_n].ptr = q; g_fb[g_fb_n].len = length; g_fb_n++; }
+  if (g_fb_n < MMAP_FB_MAX) { g_fb[g_fb_n].ptr = q; g_fb[g_fb_n].len = length; g_fb[g_fb_n].req_len = req_len; g_fb_n++; }
   mutexUnlock(&mmap_lock);
   gc_crit_exit();
   if (!__atomic_load_n(&g_gc_paused_threads, __ATOMIC_ACQUIRE))
-    debugPrintf("mmap fallback: %u MB -> newlib %p (anon=%d fd=%d)\n", (unsigned)(length >> 20), q, anon, fd);
+    debugPrintf("mmap fallback: %u MB (req %u MB) -> newlib %p (anon=%d fd=%d)\n",
+                (unsigned)(length >> 20), (unsigned)(req_len >> 20), q, anon, fd);
   return q;
 }
-static int mmap_fallback_free(void *addr) {
+static int mmap_fallback_free(void *addr, size_t len) {
+  uintptr_t a = (uintptr_t)addr;
   gc_crit_enter();
   mutexLock(&mmap_lock);
   for (int i = 0; i < g_fb_n; i++) {
-    if (g_fb[i].ptr == addr) {
+    uintptr_t b = (uintptr_t)g_fb[i].ptr;
+    if (a == b && len >= g_fb[i].len) {
       g_fb[i] = g_fb[--g_fb_n];
       mutexUnlock(&mmap_lock);
       gc_crit_exit();
       free(addr);
+      return 1;
+    }
+    if (a >= b && a < b + g_fb[i].req_len) {
+      /* Partial/tail munmap (e.g. Unity trimming alignment over-map tail): absorb cleanly. */
+      mutexUnlock(&mmap_lock);
+      gc_crit_exit();
       return 1;
     }
   }
@@ -1272,7 +1288,7 @@ static void *mmap64_fake(void *addr, size_t length, int prot, int flags, int fd,
                   (unsigned)(length >> 20), (unsigned)((used * MMAP_PAGE) >> 20),
                   (unsigned)(mmap_usable >> 20), (unsigned)g_munmap_big_count);
     }
-    return mmap_fallback(length, anon, fd, (long)offset);
+    return mmap_fallback(length, prot, anon, fd, (long)offset);
   }
   if (!anon && fd >= 0) {
     off_t cur = lseek_fake(fd, 0, SEEK_CUR);
@@ -1294,7 +1310,7 @@ static void *mmap64_fake(void *addr, size_t length, int prot, int flags, int fd,
 // they leaking? munmap was previously unlogged, so "0 munmaps" in a trace was
 // inconclusive. Count + log big frees; the count is also printed on "arena FULL".
 static int munmap_fake(void *addr, size_t length) {
-  if (mmap_fallback_free(addr)) return 0;   // newlib-fallback allocation (pinned dedup maps: no-op)
+  if (mmap_fallback_free(addr, length)) return 0;   // newlib-fallback allocation (pinned dedup maps: no-op)
   if (oc_contains(addr)) {                   // stack-region OC reservation
     gc_crit_enter();
     mutexLock(&oc_lock);

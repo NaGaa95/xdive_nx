@@ -28,7 +28,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 TARGET		:=	xdive_nx
 APP_TITLE	:=	Mega Man X DiVE
 APP_AUTHOR	:=	naga
-APP_VERSION	:=	1.0.0
+APP_VERSION	:=	1.0.1
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data
@@ -69,6 +69,7 @@ else
 MESA26_PREFIX ?= $(MESA26_DEFAULT)
 endif
 export MESA26_PREFIX
+export MESA20_PREFIX
 
 ifeq ($(MESA),26)
 # The static Horizon stack is heavily circular (zink <-> nvk <-> nir <-> util),

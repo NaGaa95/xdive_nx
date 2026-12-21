@@ -1859,9 +1859,74 @@ static void *call_object(void *obj, const char *name, va_list va) {
   return NULL;
 }
 
+static void nx_show_soft_input(void *obj, void *j_init, int type, int secure,
+                               void *j_placeholder, int char_limit) {
+  static volatile int in_swkbd = 0;
+  if (__atomic_exchange_n(&in_swkbd, 1, __ATOMIC_ACQ_REL)) return;
+
+  const FakeString *fi = j_init;
+  const FakeString *fp = j_placeholder;
+  const char *init_txt = (fi && fi->tag == TAG_STRING && fi->utf) ? fi->utf : "";
+  const char *ph_txt   = (fp && fp->tag == TAG_STRING && fp->utf) ? fp->utf : "";
+
+  SwkbdConfig kbd;
+  char out[256] = { 0 };
+  Result rc = swkbdCreate(&kbd, 0);
+  if (R_SUCCEEDED(rc)) {
+    if (secure) {
+      swkbdConfigMakePresetPassword(&kbd);
+    } else {
+      swkbdConfigMakePresetDefault(&kbd);
+      if (type == 4 || type == 5)
+        swkbdConfigSetType(&kbd, SwkbdType_NumPad);
+    }
+    if (init_txt[0]) swkbdConfigSetInitialText(&kbd, init_txt);
+    if (ph_txt[0])   swkbdConfigSetGuideText(&kbd, ph_txt);
+    int max_len = (char_limit > 0 && char_limit < 255) ? char_limit : 64;
+    swkbdConfigSetStringLenMax(&kbd, max_len);
+    rc = swkbdShow(&kbd, out, sizeof(out));
+    swkbdClose(&kbd);
+  }
+
+  typedef void (*fn_set_str)(void *env, void *thiz, void *jstr);
+  typedef void (*fn_set_vis)(void *env, void *thiz, uint8_t vis);
+  typedef void (*fn_noarg)(void *env, void *thiz);
+  fn_set_str set_str = (fn_set_str)jni_get_native("nativeSetInputString");
+  fn_set_vis set_vis = (fn_set_vis)jni_get_native("nativeSetKeyboardIsVisible");
+  fn_noarg   closed  = (fn_noarg)jni_get_native("nativeSoftInputClosed");
+  fn_noarg   cancel  = (fn_noarg)jni_get_native("nativeSoftInputCanceled");
+
+  if (R_SUCCEEDED(rc)) {
+    debugPrintf("JNI: showSoftInput -> \"%s\"\n", out);
+    if (set_str) set_str(fake_env, obj, jni_make_string(out));
+    if (set_vis) set_vis(fake_env, obj, 0);
+    if (closed)  closed(fake_env, obj);
+  } else {
+    debugPrintf("JNI: showSoftInput -> canceled (rc=0x%x)\n", (unsigned)rc);
+    if (set_vis) set_vis(fake_env, obj, 0);
+    if (cancel)  cancel(fake_env, obj);
+    else if (closed) closed(fake_env, obj);
+  }
+
+  __atomic_store_n(&in_swkbd, 0, __ATOMIC_RELEASE);
+}
+
 static void call_void(void *obj, const char *name, va_list va) {
   if (nx_prefs_editor_recv(obj) && !strcmp(name, "apply")) {
     nx_prefs_commit(obj);
+    return;
+  }
+  if (!strcmp(name, "showSoftInput")) {
+    void *j_init = va_arg(va, void *);
+    int type       = va_arg(va, int);
+    int correction = va_arg(va, int);
+    int multiline  = va_arg(va, int);
+    int secure     = va_arg(va, int);
+    int alert      = va_arg(va, int);
+    void *j_ph     = va_arg(va, void *);
+    int char_limit = va_arg(va, int);
+    (void)correction; (void)multiline; (void)alert;
+    nx_show_soft_input(obj, j_init, type, secure, j_ph, char_limit);
     return;
   }
   // Activity.runOnUiThread(Runnable): no real UI thread -- run it inline so the
@@ -2349,6 +2414,14 @@ static juint j_CallIntMethodA(void *env, void *obj, FakeID *id, const void *args
 static void j_CallVoidMethodA(void *env, void *obj, FakeID *id, const void *args) {
   (void)env; const void *const *a = (const void *const *)args;
   if (!strcmp(id->name, "runOnUiThread") && a) { run_proxy((void *)a[0], "java/lang/Runnable", "run", "()V"); return; }
+  if (!strcmp(id->name, "showSoftInput") && a) {
+    int32_t type = 0, secure = 0, char_limit = 0;
+    memcpy(&type, &a[1], 4);
+    memcpy(&secure, &a[4], 4);
+    memcpy(&char_limit, &a[7], 4);
+    nx_show_soft_input(obj, (void *)a[0], type, secure, (void *)a[6], char_limit);
+    return;
+  }
   call_void_v(obj, id->name);
 }
 static juint j_CallStaticBooleanMethodV(void *env, void *cls, FakeID *id, va_list va) { (void)env; return call_boolean(cls, id->name, va); }

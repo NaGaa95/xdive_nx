@@ -102,12 +102,17 @@ void debugFlush(void) {
 #define NX_PERF_CFG_HANDHELD_460 0x92220008u
 #define NX_PERF_CFG_HANDHELD_384 0x00020004u
 
+static u32 s_handheld_perf_cfg = NX_PERF_CFG_HANDHELD_460;
+
 void perf_init_handheld_460(void) {
   Result rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, NX_PERF_CFG_HANDHELD_460);
   if (R_SUCCEEDED(rc)) {
+    s_handheld_perf_cfg = NX_PERF_CFG_HANDHELD_460;
     debugPrintf("[perf] handheld GPU profile set to 460.8 MHz (0x%08x)\n", NX_PERF_CFG_HANDHELD_460);
   } else {
     Result rc2 = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, NX_PERF_CFG_HANDHELD_384);
+    if (R_SUCCEEDED(rc2))
+      s_handheld_perf_cfg = NX_PERF_CFG_HANDHELD_384;
     debugPrintf("[perf] handheld 460MHz rc=0x%x -> fallback 384MHz (0x%08x) rc=0x%x\n",
                 (unsigned)rc, NX_PERF_CFG_HANDHELD_384, (unsigned)rc2);
   }
@@ -121,10 +126,10 @@ void cpu_boost(int on) {
   if (prev == want) return;
   appletSetCpuBoostMode(want ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
   if (!want) {
-    /* Re-assert handheld 460.8 MHz GPU profile after exiting FastLoad mode. */
-    apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, NX_PERF_CFG_HANDHELD_460);
+    /* Re-assert handheld GPU profile after exiting FastLoad mode. */
+    apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, s_handheld_perf_cfg);
   }
-  debugPrintf("[perf] CPU boost %s\n", want ? "ON (1785 MHz FastLoad)" : "OFF (Normal / 460MHz HH GPU)");
+  debugPrintf("[perf] CPU boost %s\n", want ? "ON (1785 MHz FastLoad)" : "OFF (Normal / handheld GPU)");
 }
 
 int ret0(void) { return 0; }
